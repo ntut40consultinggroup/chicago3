@@ -28,7 +28,16 @@ class GDriveStorage(Storage):
         if self._token is None:
             r = self.s.post("https://oauth2.googleapis.com/token", data=dict(**self.cfg, grant_type="refresh_token"),
                             timeout=30)
-            r.raise_for_status()
+            if not r.ok:
+                try:
+                    j = r.json()
+                    why = f"{j.get('error')}：{j.get('error_description', '')}"
+                except ValueError:
+                    why = r.text[:200]
+                hint = ("refresh token 已失效或貼錯（多了引號、空白，或不是這個 client 發的），請到「系統診斷」重新授權"
+                        if "invalid_grant" in why else
+                        "client_id／client_secret 不對" if "invalid_client" in why else "")
+                raise RuntimeError(f"Google 授權失敗（HTTP {r.status_code}）{why}。{hint}")
             self._token = r.json()["access_token"]
         return {"Authorization": f"Bearer {self._token}"}
 
