@@ -148,14 +148,21 @@ def sync_prices(store: Storage, codes: list[str], start: str, end: str, token: s
 
 
 def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, session=None, log=print,
-                     checkpoint: int = 20, pause: float = 3.0, fetch_day=None, fetch_divs=None) -> dict:
+                     checkpoint: int = 20, pause: float = 3.0, fetch_day=None, fetch_divs=None,
+                     fetch_stock=None, token: str | None = None,
+                     per_stock_min_days: int = 20, per_stock_max_codes: int = 40) -> dict:
     """用證交所資料更新股價與除權息：一個交易日一次（涵蓋全部股票），除權息一次查整段期間。
 
     交易日曆取自報酬指數（tri.parquet，所以要先同步報酬指數）。最新一天優先用已存的當日快照，不必再查。
     每處理 checkpoint 個交易日存一次，中斷可續傳。
+
+    新進股票池（或久未更新）的股票：缺 per_stock_min_days 天以上、且這種股票不超過 per_stock_max_codes 檔時，
+    改成逐檔抓自己的歷史（FinMind，一檔一次），不必把整段期間的全市場資料逐日重抓。抓不到的再走逐日。
+    除權息：還沒抓過完整歷史的代號（manifest 的 dividends_codes 沒有它），一次查整段期間補齊。
     """
     fetch_day = fetch_day or (lambda d: twse_daily.fetch_mi_index(d, session))
     fetch_divs = fetch_divs or (lambda a, b: twse_daily.fetch_twt49u(a, b, session))
+    fetch_stock = fetch_stock or (lambda c, a, b: finmind.fetch_frame("TaiwanStockPrice", c, a, b, token))
     tri = _read_parquet(store, f"{M}/tri.parquet", ["date"])
     days = sorted(d for d in tri.date.astype(str) if start <= d <= end)
     if not days:
@@ -163,8 +170,6 @@ def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, ses
     man = read_manifest(store)
     through = man.get("prices_through", {})
     want = {c: [d for d in days if d > through.get(c, "")] for c in codes}
-    need = sorted({d for ds in want.values() for d in ds})
-    log(f"需要補 {len(need)} 個交易日（{len(codes)} 檔）")
     prices = _read_parquet(store, f"{M}/prices.parquet", PRICE_COLS)
     new_p, snap_day = [], man.get("snapshot")
     codeset = set(codes)
@@ -182,6 +187,28 @@ def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, ses
         man["price_source"] = "twse"
         _write_manifest(store, man)
 
+    # 逐檔補：新進或久未更新的少數股票
+    long_ = [c for c, ds in want.items() if len(ds) >= per_stock_min_days]
+    if 0 < len(long_) <= per_stock_max_codes:
+        log(f"逐檔補 {len(long_)} 檔新進股票的歷史")
+        got = 0
+        for c in long_:
+            try:
+                df = fetch_stock(c, want[c][0], want[c][-1]).reindex(columns=PRICE_COLS)
+            except Exception as e:      # 抓不到就留給逐日
+                log(f"  {c} 逐檔失敗（{type(e).__name__}），改走逐日")
+                continue
+            df = df[df.date.astype(str).isin(set(want[c]))]
+            if len(df):
+                last = str(df.date.max())
+                new_p.append(df.assign(stock_id=c))
+                through[c] = max(through.get(c, ""), last)
+                want[c] = [d for d in want[c] if d > last]
+                got += 1
+        save("")
+        log(f"逐檔完成 {got}/{len(long_)} 檔")
+    need = sorted({d for ds in want.values() for d in ds})
+    log(f"需要逐日補 {len(need)} 個交易日（{len(codes)} 檔）")
     for i, d in enumerate(need):
         if d == snap_day and store.exists(f"{M}/snapshot/{d.replace('-', '')}/exchangeReport_STOCK_DAY_ALL.json"):
             rows = json.loads(store.read_bytes(f"{M}/snapshot/{d.replace('-', '')}/exchangeReport_STOCK_DAY_ALL.json"))
@@ -195,17 +222,22 @@ def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, ses
             log(f"交易日進度 {i + 1}/{len(need)}（已存檔）")
     if need:
         save(need[-1])
-    # 除權息：從上次查到的日期之後查到 end（一次）
+    # 除權息：有代號還沒抓過完整歷史 → 整段期間查一次；否則從上次查到的日期之後查到 end（一次）
     dthrough = man.get("dividends_through")
-    a = (date.fromisoformat(dthrough) + timedelta(days=1)).isoformat() if dthrough else start
+    known = set(man.get("dividends_codes", []))
+    missing = codeset - known
+    a = start if (missing or not dthrough) else (date.fromisoformat(dthrough) + timedelta(days=1)).isoformat()
     divs = _read_parquet(store, f"{M}/dividends.parquet", DIV_COLS)
     if a <= end:
+        if missing and dthrough:
+            log(f"補 {len(missing)} 檔的完整除權息歷史")
         nd = fetch_divs(a, end).reindex(columns=DIV_COLS)
         nd = nd[nd.stock_id.astype(str).isin(codeset)]
         if len(nd):
             divs = pd.concat([divs, nd]).drop_duplicates(["stock_id", "date"], keep="last").sort_values(["stock_id", "date"])
         _write_parquet(store, f"{M}/dividends.parquet", divs)
         man["dividends_through"] = end
+        man["dividends_codes"] = sorted(known | codeset)
         _write_manifest(store, man)
     elif not store.exists(f"{M}/dividends.parquet"):
         _write_parquet(store, f"{M}/dividends.parquet", divs)
@@ -328,7 +360,7 @@ def run_sync(store: Storage, registry: list[dict], start: str = "2024-11-01", to
         codes = universe_from_snapshot(store, day, top_n)
         if price_source in ("twse", "auto"):
             try:
-                out["prices"] = sync_prices_twse(store, codes, start, day, log=log)
+                out["prices"] = sync_prices_twse(store, codes, start, day, log=log, token=token)
             except (requests.RequestException, RuntimeError) as e:
                 if price_source == "twse":
                     raise

@@ -71,13 +71,65 @@ def test_sync_prices_twse_incremental_and_snapshot(tmp_path):
     assert set(p.stock_id) == {"2330", "2454"} and len(p) == 10       # 只留股票池裡的代號
     man = sync.read_manifest(st)
     assert man["prices_through"] == {"2330": "2026-11-20", "2454": "2026-11-20"} and man["dividends_through"] == "2026-11-20"
-    # 第二次：新加入 1101 → 只為它補（全部交易日），其他不重抓；除權息已是最新也不再查
+    # 第二次：新加入 1101（缺 5 天，少於逐檔門檻）→ 逐日只為它補，其他不重抓；
+    # 1101 還沒有完整除權息歷史 → 整段期間查一次
     asked.clear()
     divq.clear()
     sync.sync_prices_twse(st, ["2330", "2454", "1101"], "2026-11-16", "2026-11-20", fetch_day=fday, fetch_divs=fdiv,
                           pause=0, log=lambda *_: None)
-    assert asked == days[:-1] and divq == []
-    assert sync.read_manifest(st)["prices_through"]["1101"] == "2026-11-20"
+    assert asked == days[:-1] and divq == [("2026-11-16", "2026-11-20")]
+    man = sync.read_manifest(st)
+    assert man["prices_through"]["1101"] == "2026-11-20" and set(man["dividends_codes"]) == {"2330", "2454", "1101"}
+    # 第三次：沒有新代號、除權息已是最新 → 都不再查
+    asked.clear()
+    divq.clear()
+    sync.sync_prices_twse(st, ["2330", "2454", "1101"], "2026-11-16", "2026-11-20", fetch_day=fday, fetch_divs=fdiv,
+                          pause=0, log=lambda *_: None)
+    assert asked == [] and divq == []
+
+
+def test_sync_prices_twse_new_entrant_per_stock(tmp_path):
+    """新進股票缺很多天：逐檔抓歷史，不逐日重抓整段；逐檔來源少最後一天時，那一天走快照／逐日。"""
+    days = [f"2026-10-{d:02d}" for d in range(1, 31)] + ["2026-11-02"]
+    snap = [dict(Code=c, ClosingPrice="10", Change="0", TradeValue="1") for c in ("2330", "9999")]
+    st = _store_with_calendar(tmp_path, days, ("2026-11-02", snap))
+    man = sync.read_manifest(st)
+    man.update(prices_through={"2330": "2026-10-30"}, dividends_through="2026-10-30", dividends_codes=["2330"])
+    sync._write_manifest(st, man)
+    asked, per = [], []
+
+    def fday(d):
+        asked.append(d)
+        return pd.DataFrame(dict(date=d, stock_id=["2330", "9999"], close=1.0, spread=0.0, Trading_money=1.0))
+
+    def fstock(c, a, b):
+        per.append((c, a, b))
+        return pd.DataFrame(dict(date=days[:-1], stock_id=c, close=2.0, spread=0.0, Trading_money=1.0))  # 少最後一天
+
+    sync.sync_prices_twse(st, ["2330", "9999"], days[0], days[-1], fetch_day=fday, fetch_stock=fstock,
+                          fetch_divs=lambda a, b: pd.DataFrame(), pause=0, log=lambda *_: None)
+    assert per == [("9999", days[0], days[-1])]          # 只逐檔抓新進的 9999
+    assert asked == []                                   # 最後一天兩檔都用快照，不必逐日查
+    p = pd.read_parquet(io.BytesIO(st.read_bytes("_market/prices.parquet")))
+    assert len(p[p.stock_id == "9999"]) == len(days) and len(p[p.stock_id == "2330"]) == 1
+    assert sync.read_manifest(st)["prices_through"] == {"2330": "2026-11-02", "9999": "2026-11-02"}
+
+
+def test_sync_prices_twse_per_stock_failure_falls_back_to_daily(tmp_path):
+    days = [f"2026-10-{d:02d}" for d in range(1, 31)]
+    st = _store_with_calendar(tmp_path, days)
+    asked = []
+
+    def fday(d):
+        asked.append(d)
+        return pd.DataFrame(dict(date=d, stock_id=["9999"], close=1.0, spread=0.0, Trading_money=1.0))
+
+    def fstock(c, a, b):
+        raise RuntimeError("FinMind 402")
+
+    sync.sync_prices_twse(st, ["9999"], days[0], days[-1], fetch_day=fday, fetch_stock=fstock,
+                          fetch_divs=lambda a, b: pd.DataFrame(), pause=0, log=lambda *_: None)
+    assert asked == days and sync.read_manifest(st)["prices_through"]["9999"] == days[-1]
 
 
 def test_sync_prices_twse_checkpoint_resume(tmp_path):
