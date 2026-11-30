@@ -16,6 +16,7 @@ from chicago3.storage import GDriveStorage, LocalStorage, open_storage
 class _Resp:
     def __init__(self, js=None, content=b"", status=200):
         self._js, self.content, self.status_code = js, content, status
+        self.ok = status < 400
 
     def json(self):
         return self._js
