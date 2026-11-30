@@ -147,6 +147,18 @@ def sync_prices(store: Storage, codes: list[str], start: str, end: str, token: s
     return dict(updated=done, skipped=skipped, failed=failed, rows=len(state["prices"]))
 
 
+def _fetch_divs_chunked(fetch_divs, a: str, b: str, days: int = 92) -> pd.DataFrame:
+    """除權息結果表分段查（每段約一季）：整段兩年一次查，證交所有時會逾時。"""
+    out, s = [], date.fromisoformat(a)
+    last = date.fromisoformat(b)
+    while s <= last:
+        e = min(s + timedelta(days=days - 1), last)
+        out.append(fetch_divs(s.isoformat(), e.isoformat()))
+        s = e + timedelta(days=1)
+    out = [d for d in out if len(d)]
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=DIV_COLS)
+
+
 def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, session=None, log=print,
                      checkpoint: int = 20, pause: float = 3.0, fetch_day=None, fetch_divs=None,
                      fetch_stock=None, token: str | None = None,
@@ -231,7 +243,12 @@ def sync_prices_twse(store: Storage, codes: list[str], start: str, end: str, ses
     if a <= end:
         if missing and dthrough:
             log(f"補 {len(missing)} 檔的完整除權息歷史")
-        nd = fetch_divs(a, end).reindex(columns=DIV_COLS)
+        try:
+            nd = _fetch_divs_chunked(fetch_divs, a, end).reindex(columns=DIV_COLS)
+        except (requests.RequestException, RuntimeError) as e:
+            # 股價已經存好了：除權息失敗只記錄，不讓整個股價步驟失敗；下次同步會再補
+            log(f"除權息查詢失敗（{type(e).__name__}），下次同步再補")
+            return dict(updated_days=len(need), codes=len(codes), dividends="失敗，下次再補", rows=len(prices), source="twse")
         nd = nd[nd.stock_id.astype(str).isin(codeset)]
         if len(nd):
             divs = pd.concat([divs, nd]).drop_duplicates(["stock_id", "date"], keep="last").sort_values(["stock_id", "date"])

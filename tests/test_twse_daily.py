@@ -168,3 +168,32 @@ def test_run_sync_auto_falls_back_to_finmind(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "sync_prices", lambda *a, **k: dict(source="finmind"))
     out = sync.run_sync(st, [], steps=("prices",), log=lambda *_: None)
     assert out["prices"]["source"] == "finmind"
+
+
+def test_dividends_chunked_and_failure_does_not_lose_prices(tmp_path):
+    days = ["2026-11-19", "2026-11-20"]
+    st = _store_with_calendar(tmp_path, days)
+    q = []
+
+    def fdiv(a, b):
+        q.append((a, b))
+        return pd.DataFrame()
+
+    fday = lambda d: pd.DataFrame(dict(date=d, stock_id=["2330"], close=1.0, spread=0.0, Trading_money=1.0))
+    sync.sync_prices_twse(st, ["2330"], "2026-01-01", "2026-11-20", fetch_day=fday, fetch_divs=fdiv, pause=0,
+                          log=lambda *_: None)
+    assert q[0] == ("2026-01-01", "2026-04-02") and q[-1][1] == "2026-11-20" and len(q) == 4   # 每段約一季
+    # 除權息逾時：股價照樣存好、不丟例外，除權息留到下次
+    sync._write_parquet(st, "_market/tri.parquet", pd.DataFrame(dict(date=days + ["2026-11-23"], stock_id="TAIEX", price=1.0)))
+    man = sync.read_manifest(st)
+    man["dividends_codes"] = []
+    sync._write_manifest(st, man)
+
+    def boom(a, b):
+        raise sync.requests.ReadTimeout("slow")
+
+    r = sync.sync_prices_twse(st, ["2330"], "2026-01-01", "2026-11-23", fetch_day=fday, fetch_divs=boom, pause=0,
+                              log=lambda *_: None)
+    man = sync.read_manifest(st)
+    assert man["prices_through"]["2330"] == "2026-11-23" and man["dividends_through"] == "2026-11-20"
+    assert r["dividends"].startswith("失敗")
