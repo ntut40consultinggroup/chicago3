@@ -99,6 +99,22 @@ def test_gdrive_reuses_root_and_token():
     assert fd.token_calls == 2                                # 每個實例只換一次 token
 
 
+
+def test_gdrive_refreshes_token_before_expiry(monkeypatch):
+    """access token 約 1 小時失效：同步跑超過 1 小時時，要在到期前自動換新（不然會 401）。"""
+    import chicago3.storage.gdrive as gd
+    now = [1000.0]
+    monkeypatch.setattr(gd.time, "monotonic", lambda: now[0])
+    fd = FakeDrive()
+    g = GDriveStorage("c", "s", "r", session=fd)
+    g.write_text("x/1.txt", "1")
+    now[0] += 3000                       # 50 分鐘：還沒到期前 5 分鐘，不換
+    g.write_text("x/2.txt", "2")
+    assert fd.token_calls == 1
+    now[0] += 400                        # 56 分鐘：進入到期前 5 分鐘，換新
+    g.write_text("x/3.txt", "3")
+    assert fd.token_calls == 2 and g.list("x") == ["1.txt", "2.txt", "3.txt"]
+
 def test_open_storage(tmp_path, monkeypatch):
     assert isinstance(open_storage(f"local:{tmp_path}"), LocalStorage)
     for k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"):

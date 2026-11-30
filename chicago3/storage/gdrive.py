@@ -4,6 +4,7 @@
 - 路徑 "a/b/c.json"：逐層找資料夾，寫入時不存在就建立；同名檔案存在就更新內容。
 """
 import json
+import time
 
 import requests
 
@@ -21,11 +22,12 @@ class GDriveStorage(Storage):
         self.root_name = root_name
         self.s = session or requests.Session()
         self._token = None
+        self._expires = 0.0      # time.monotonic() 到期時間；access token 約 1 小時失效
         self._ids: dict[str, str] = {}
 
     # ---------- 底層 ----------
     def _auth(self) -> dict:
-        if self._token is None:
+        if self._token is None or time.monotonic() > self._expires - 300:   # 到期前 5 分鐘換新
             r = self.s.post("https://oauth2.googleapis.com/token", data=dict(**self.cfg, grant_type="refresh_token"),
                             timeout=30)
             if not r.ok:
@@ -38,7 +40,9 @@ class GDriveStorage(Storage):
                         if "invalid_grant" in why else
                         "client_id／client_secret 不對" if "invalid_client" in why else "")
                 raise RuntimeError(f"Google 授權失敗（HTTP {r.status_code}）{why}。{hint}")
-            self._token = r.json()["access_token"]
+            j = r.json()
+            self._token = j["access_token"]
+            self._expires = time.monotonic() + float(j.get("expires_in", 3600))
         return {"Authorization": f"Bearer {self._token}"}
 
     def _q(self, q: str) -> list[dict]:
